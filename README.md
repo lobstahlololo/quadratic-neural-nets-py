@@ -20,6 +20,30 @@ g++ -DQQ_BLAS_GENERIC -DTRAINING_ON example_mnist.cpp -o mnist
 ```
 Congrats! You've now trained a small scale MNIST digit recognition model using quadratic neurons.
 
+## Python port
+
+`python/` is a PyTorch port of the same network: the C++ layer stack, the same
+flat weight buffer (`transformer_weights.bin` is byte-compatible in both
+directions), the same sum-reduced cross entropy, Adam update and per-epoch
+cosine schedule, and the same byte-level BPE tokenizer.
+
+```
+python python/train.py --train documentation/heroes_journey.txt --epochs 3
+python python/generate.py --weights runs/python/transformer_weights.bin --vocab runs/python/transformer_vocab.txt
+python python/check_equivalence.py
+```
+
+`check_equivalence.py` compiles `model/network.cpp` with the C++ headers, runs
+one forward pass and compares every intermediate tensor against the port
+(worst difference 3e-7). See `python/README.md`.
+
+On TinyStories (384-token BPE, 2.28M parameters) the port reaches validation
+loss **5.470** from `ln 384 = 5.951` in 4,000 steps and then stops; ten times the
+learning rate stops in the same place. A learnable corpus drops to 0.648 in 150
+steps with the same code, so the floor is the reference architecture's lack of
+positional information — the model can only condition on the multiset of
+preceding tokens. Numbers and the diagnostic are in `python/README.md`.
+
 ## Proofs and Motivations
 
 1. Taylor Series Math
@@ -70,8 +94,8 @@ While two linear layers with a non-linear function can *approximate* a quadratic
 
 ## Experiment 001 - TinyStories baseline (verified)
 
-One bounded run of the existing research harness (`python/research`), using the
-frozen architecture in `python/model.py`, the existing `Trainer`, optimizer,
+One bounded run of the research harness that `python/` has since replaced (see **Python port**), using the
+frozen C++ architecture (`model/network.cpp`), the existing `Trainer`, optimizer,
 scheduler, streaming data pipeline and character tokenizer unchanged. No
 hyperparameter was tuned. This is a test of whether the current quadratic
 transformer learns anything measurable on TinyStories, not a benchmark.

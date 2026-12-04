@@ -1,0 +1,207 @@
+# Python port of the quadratic neural net
+
+This directory is a PyTorch port of the C++ implementation in this repository.
+It is not a re-interpretation: every layer, the weight buffer layout, the loss,
+the optimizer and the schedule are taken from the C++ sources, and
+`check_equivalence.py` compiles those sources and compares every intermediate
+tensor against the port.
+
+```
+python/
+  qnn/model.py        the network: QuadraticDense, QuadraticNorm, Attention,
+                      TokenEmbedding, QuadraticTransformer (+ flat weight file)
+  qnn/tokenizer.py    byte-level BPE (training, encoding, vocabulary file)
+  qnn/data.py         streaming windows / batches
+  qnn/optim.py        Adam update + per-epoch cosine schedule
+  qnn/trainer.py      the training loop
+  qnn/generate.py     sampling
+  train.py            train a model from a text file
+  generate.py         sample from a trained `transformer_weights.bin`
+  check_equivalence.py  C++ vs Python comparison (compiles the repo)
+  cpp/reference_dump.cpp  the C++ side of that comparison
+```
+
+Requires Python 3.10+ and PyTorch (CPU is enough).
+
+## Where each piece comes from
+
+| Python | C++ |
+| --- | --- |
+| `qnn.model.QuadraticDense` | `Layer::forward` in `model/network.cpp` |
+| `qnn.model.QuadraticNorm` | `LearnableLayerNormImpl` in `boilerplate/activations.h` |
+| `qnn.model.Attention` | `AttentionForward` in `boilerplate/activations.h` |
+| `qnn.model.TokenEmbedding` | `EmbeddingForward` in `boilerplate/activations.h` |
+| `qnn.model.QuadraticTransformer` | `documentation/example_transformer.cpp` |
+| `QuadraticTransformer.init_xavier` | `xavier_initialisation` in `boilerplate/weight_inits.h` |
+| `QuadraticTransformer.load_flat` / `save_flat` | `setupNeuralNetwork` / `save_weights` |
+| `qnn.tokenizer` | `train_bpe_vocabulary`, `bpe_tokenize`, `save/load_vocabulary` |
+| `qnn.data` | the window loop in `documentation/example_transformer.cpp` |
+| `qnn.optim` | `train_adams` in `boilerplate/train_functions.h`, cosine in `train/train.cpp` |
+| `qnn.trainer` | `trainScheduler` in `train/train.cpp` |
+| `qnn.generate` | `generate_tokens` in `boilerplate/inference.h` |
+
+The details that matter, all reproduced exactly:
+
+* a dense layer is `y = x @ W_lin.T + (x*x) @ W_quad.T + bias`, weights stored
+  as `[W_quad][W_lin][bias]`, each `(out, in)`;
+* a norm block is that layer plus LayerNorm over features (biased variance,
+  `eps = 1e-5`) with `[gamma][beta]` stored after the dense weights;
+* attention is one parametric layer of `3 * dim * dim` `[Wq][Wk][Wv]` weights,
+  applied as `x @ W` (no transpose, no bias), `1/sqrt(dim)` scale, causal mask
+  of `-1e30`, softmax, `attn @ v`; heads run one after another, not in parallel;
+* no residual connections and no positional information anywhere;
+* gradients are **sum**-reduced cross entropy (`softmax - onehot` per token,
+  never divided by the row count) while the reported loss is the C++
+  `mean(-log(p_target + 1e-7))`;
+* `lr_eff = lr / batch_size`, decoupled weight decay `0.01`, and the
+  `W_quad` block alone gets the `0.7` lr/decay scale;
+* the schedule is per-epoch cosine, `j` resetting at the start of every epoch;
+* `transformer_weights.bin` is the same flat float32 buffer in the same order,
+  so either implementation can load the other's file.
+
+## Usage
+
+Train (defaults are `example_transformer.cpp`'s: 128 embedding, 512
+feedforward, 4 layers, 4 sequential heads, sequence 128, batch 8, lr 1e-3 ->
+1e-5, 100 epochs, BPE vocabulary of 128):
+
+```
+python python/train.py --train documentation/heroes_journey.txt --epochs 3
+```
+
+Sample from the result:
+
+```
+python python/generate.py --weights runs/python/transformer_weights.bin \
+    --vocab runs/python/transformer_vocab.txt --prompt "The hero " --tokens 128
+```
+
+Train on a large corpus: pass an existing vocabulary (`--vocab`) instead of
+retraining BPE, which is the C++ algorithm and therefore `O(tokens x merges)`.
+
+```
+python python/train.py --train data/TinyStories/tinystories-train.txt \
+    --valid data/TinyStories/tinystories-valid.txt \
+    --vocab transformer_vocab.txt --seq 64 --batch 8 \
+    --epochs 1 --max-steps-per-epoch 500 --output-dir runs/python_tinystories
+```
+
+`--vocab-size`, `--emb`, `--ff`, `--blocks`, `--heads`, `--seq`, `--stride`,
+`--batch`, `--lr`, `--min-lr`, `--weight-decay`, `--quad-scale`, `--seed`,
+`--steps-per-epoch` and `--max-steps-per-epoch` are all available; `--help`
+lists them. The training run writes `metrics.jsonl`, `checkpoint.pt`,
+`transformer_weights.bin` and `transformer_vocab.txt`.
+
+## Equivalence with the C++
+
+```
+python python/check_equivalence.py
+```
+
+This compiles `cpp/reference_dump.cpp` together with `model/network.cpp` and
+`math/math.cpp` (with `-DQQ_BLAS_GENERIC` when `cblas.h` is available, without
+it otherwise, and with a static libstdc++ so a mismatched DLL cannot shadow the
+toolchain), runs one C++ forward pass and compares the port stage by stage.
+
+Measured on this machine:
+
+| configuration | parameters (both sides) | worst stage difference | loss difference |
+| --- | --- | --- | --- |
+| emb 16, ff 32, 2 layers, 2 heads, seq 8, batch 2, vocabulary 64 | 13,200 | 2.98e-07 | 6.0e-07 |
+| emb 32, ff 64, 2 layers, 3 heads, seq 16, batch 3, vocabulary 96 | 55,040 | 3.58e-07 | 4.6e-06 |
+
+Every stage (embedding, each norm, each attention head, each feedforward block,
+final norm, output softmax) matches to `~3e-7`, i.e. float32 rounding. Saving
+the loaded model back produces a byte-identical weight file, so the buffer
+layout matches in both directions.
+
+A smoke test of the whole pipeline on `documentation/heroes_journey.txt`
+(emb 32, ff 64, 2 layers, 2 heads, seq 32, batch 4, 40 steps) reaches train loss
+4.5307 and generates text with the trained vocabulary, which is the expected
+low-quality output at 40 steps.
+
+## A TinyStories run (measured)
+
+Corpus: this repository's `data/TinyStories/` (1.92 GB train, 19.4 MB valid).
+The vocabulary was trained once on the first 128 KiB of the train split and
+reused with `--vocab`, because BPE training is `O(tokens x merges)` and takes
+276 s for that sample already: 384 tokens, 2.53 bytes per token.
+
+```
+python python/train.py --train data/TinyStories/tinystories-train.txt \
+    --valid data/TinyStories/tinystories-valid.txt --vocab runs/ts_vocab.txt \
+    --emb 128 --ff 512 --blocks 4 --heads 4 --seq 64 --batch 8 \
+    --epochs 1 --steps-per-epoch 3000 --max-steps-per-epoch 3000 \
+    --lr 0.001 --min-lr 0.00001 --output-dir runs/python_tinystories
+```
+
+| quantity | value |
+| --- | --- |
+| parameters | 2,283,776 |
+| architecture | `example_transformer.cpp`'s stack: embedding(384, 128), 4 blocks, final norm, output layer — no residual connections, no positional information |
+| context / stride / batch | 64 / 32 / 8, i.e. 512 tokens per step |
+| optimizer | Adam, lr 1e-3 -> 1e-5 cosine over one epoch, weight decay 0.01, `W_quad` scale 0.7 (`lr_eff = lr/batch_size`) |
+| validation | 25 fixed batches = 12,800 tokens |
+| hardware | CPU only, PyTorch 2.13.0, Python 3.14.7 |
+
+| run | steps | train loss | validation loss | runtime |
+| --- | --- | --- | --- | --- |
+| untrained | 0 | - | 5.951 (= ln 384, uniform over the vocabulary) | - |
+| lr 1e-3, the C++ default | 4,000 | 5.476 | 5.470 | 912 s |
+| lr 1e-2 | 3,000 | 5.452 | 5.479 | 1,710 s |
+
+Both runs learn roughly 0.48 nats — the unigram statistics of the corpus — and
+then stop, and a ten times larger learning rate stops in the same place. That
+floor belongs to the reference architecture, not to the port:
+
+* **The port can fit.** A learnable corpus (`b"0123456789" * 400`, where the
+  window's tokens determine the next one) drops from 5.95 to **0.648** in 150
+  steps at lr 0.01, so the gradients, the sum-reduced cross entropy and the
+  Adam update are wired correctly. Gradients reach every one of the 53 weight
+  tensors, and one step moves each of them by about `lr_eff`.
+* **The port can overfit.** 20 KB of TinyStories repeated for 348 steps gives
+  5.472 at lr 1e-3, 5.412 at 2e-2 and 5.417 at 5e-2 — a plateau that a larger
+  step size does not break.
+* **Why.** Attention here has no positional information: `scores = q @ k.T`
+  comes from token content alone, so the output at a position is a
+  content-weighted average of the preceding tokens and nothing can tell the
+  model *which* token came last. The model therefore predicts the next token
+  from the multiset of the window, which carries only unigram-level evidence
+  about it — about 5.4 nats on this corpus. Sequencing information would need
+  positional embeddings or a recurrence, and neither is in the C++ reference.
+
+Sampled from the lr 1e-3 weights (temperature 1, prompt `One day, the little girl`):
+
+```
+One day, the little girlver ed to drgoke fof with abhing letttven t wasaingI was
+very leCs ciLilplaybeke uotickybthe nsrtclemaed w. He they and little girl om gp
+and o. om N at3. t d a mkhappght He . . She ve icce. robig L Ltosaid ged to bown
+thher with it oum. She ughbeand Shave n streslooked hrefriend,thonthe v,
+```
+
+Real words and fragments of TinyStories phrasing appear, but there is no
+sentence structure to sample — which is what the loss floor predicts.
+
+## Deliberate differences from the C++
+
+1. **Initialisation stream.** `init_xavier` draws `U(-b, b)` for every tensor in
+   the C++ order with the C++ bounds, but from a PyTorch generator instead of
+   `rand()`, so the sequence differs. Use `--init-weights` or a saved
+   `transformer_weights.bin` when the exact weights matter.
+2. **Generation position.** `generate_tokens` pads a short prompt with token 0
+   up to the context window and then samples from that padding position; the
+   port samples from the last real token. Everything else about generation
+   (causal forward, sampling, sliding window) is the same.
+3. **Vocabulary ids.** The C++ hands out ids in `unordered_map` iteration order;
+   the port assigns them in first-appearance / merge order, which is
+   deterministic. Only the token <-> id mapping matters to the model.
+4. **Vocabulary file.** The C++ writes `token id` separated by a space and its
+   loader splits on the first space, so it cannot read back its own file when a
+   token contains a space (the shipped `transformer_vocab.txt` does). The port
+   splits on the last space and additionally escapes `\`, newline and carriage
+   return as `\\`, `\n`, `\r`, which no line-based vocabulary file could
+   otherwise hold. Files without those tokens are byte-compatible with the C++.
+5. **Fixed-length batches.** The C++ network accepts per-sequence lengths; the
+   trainer always uses one length, and so does the port.
+6. **Numerics.** float32 everywhere, with PyTorch's accumulation order instead
+   of the C++ matmul loops, hence the ~1e-7 differences above.
