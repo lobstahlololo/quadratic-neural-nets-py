@@ -226,9 +226,10 @@ So the missing ingredients, not the quadratic layer, were what capped the earlie
 runs: the same data drops from 5.470 to 3.803 nats/token (3.13 to 2.18
 bits/byte) with *fewer* steps and 36% fewer parameters. Against the previous
 experiments in this repository (character tokenizer, best 3.081 nats/char =
-4.45 bits/byte) that is 2.0 bits/byte better. The quadratic FFN also keeps an
-edge over its linear baseline at equal steps and equal data (0.053 nats/token
-with 1.56x the parameters), which is the reference project's claim in miniature.
+4.45 bits/byte) that is 2.0 bits/byte better. The quadratic FFN also edges out
+its linear baseline there (0.053 nats/token), but that comparison is not
+parameter-matched — the quadratic model has 1.56x the parameters. See the duel
+below for what happens when the budget is held equal.
 
 Sampled from the quadratic model (temperature 1, prompt `One day, the little girl`):
 
@@ -243,8 +244,50 @@ and cond, and made can Sarafintrk in the reat," Iout and she
 Still not fluent — 3,000 steps is 5.2 MB of corpus and the vocabulary was
 learned from a 128 KiB sample — but real words, punctuation and TinyStories
 phrasing now come back, which the faithful stack never produced at any budget.
-These are one-set-of-settings comparisons, not a reproduction of the reference's
-120k-parameter or BabyLM numbers.
+
+## Quadratic vs linear FFN at matched parameters (measured)
+
+The run above compares a quadratic FFN against a linear one at equal steps, but
+the quadratic model pays for `W_quad` twice, so it has 1.56x the parameters. To
+see whether the squarewise layer itself buys anything, the two arms are matched
+on trainable parameters instead: growing the linear FFN to twice the hidden
+width exactly compensates for the frozen quadratic blocks.
+
+```
+# quadratic: 124,096 parameters
+--arch lm          --emb 48 --ff 128 --blocks 2 --heads 2
+# linear, size-matched: 124,352 parameters
+--arch lm --linear --emb 48 --ff 256 --blocks 2 --heads 2
+# linear, equal width (20% fewer parameters), a control
+--arch lm --linear --emb 48 --ff 128 --blocks 2 --heads 2
+```
+
+Three seeds each, 3,000 steps, everything else identical (vocab 384, seq 64,
+batch 8, lr 1e-3 cosine, 5.2 MB corpus):
+
+| model | parameters | val loss per seed | mean | sd | bits/byte |
+| --- | --- | --- | --- | --- | --- |
+| quadratic FFN | 124,096 | 4.940 / 4.915 / 4.932 | 4.9293 | 0.013 | 2.825 |
+| linear FFN, size-matched | 124,352 | 4.895 / 4.841 / 4.805 | **4.8471** | 0.045 | **2.777** |
+| linear FFN, equal width | 99,520 | 5.018 | — | — | 2.875 |
+
+The honest reading: **at this size the quadratic layer buys nothing.** It beats
+the equal-width linear model (4.929 vs 5.018) — the parameter count again — and
+loses to the size-matched linear model by 0.082 nats/token, with every quadratic
+seed worse than every linear seed. Wall clock is a wash (163 s vs 149 s mean).
+
+This does not refute the reference project, whose 120k TinyStories model and
+BLiMP result we have not reproduced: 3,000 steps over a 384-token vocabulary
+learned from 128 KiB is far too little data and training to separate the two
+architectures. What it does establish is that the 5.47 -> 3.80 improvement above
+came from residuals, pre-norm, RoPE and GELU, not from `W_quad`.
+
+Measurement note: the trainer validates on the first 25 batches by default
+(12,800 predicted tokens), whose standard error is +-0.022/token — the same order
+as the gap being measured. Re-scoring all seven checkpoints over 300 batches
+gives quadratic 4.8762 and size-matched linear 4.7969, i.e. -0.0793 against
+-0.0822 on the 25-batch prefix, so the gap is not an artefact of that prefix.
+The quadratic arm is also the more stable one (seed sd 0.012 vs 0.045).
 
 ## Deliberate differences from the C++
 
