@@ -15,6 +15,7 @@ port against the C++ sources tensor by tensor.
 """
 
 from .generate import generate
+from .lm import QuadraticTransformerLM
 from .model import QuadraticDense, QuadraticNorm, QuadraticTransformer, Attention, TokenEmbedding
 from .optim import CosineSchedule, QuadraticAdamW
 from .tokenizer import BPETokenizer
@@ -28,6 +29,7 @@ __all__ = [
     "QuadraticDense",
     "QuadraticNorm",
     "QuadraticTransformer",
+    "QuadraticTransformerLM",
     "TokenEmbedding",
     "TrainConfig",
     "Trainer",

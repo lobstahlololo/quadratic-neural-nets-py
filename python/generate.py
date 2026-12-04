@@ -21,6 +21,7 @@ sys.path.insert(0, HERE)
 import torch  # noqa: E402
 
 from qnn.generate import generate, text_of  # noqa: E402
+from qnn.lm import QuadraticTransformerLM  # noqa: E402
 from qnn.model import QuadraticTransformer  # noqa: E402
 from qnn.tokenizer import BPETokenizer  # noqa: E402
 
@@ -29,6 +30,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--weights", default="transformer_weights.bin")
     parser.add_argument("--vocab", default="transformer_vocab.txt")
+    parser.add_argument("--arch", default="faithful", choices=("faithful", "lm"),
+                        help="architecture the weights were trained with")
+    parser.add_argument("--linear", action="store_true",
+                        help="with --arch lm, the weights are a linear-FFN baseline")
     parser.add_argument("--emb", type=int, default=128)
     parser.add_argument("--ff", type=int, default=512)
     parser.add_argument("--blocks", type=int, default=4)
@@ -42,13 +47,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     tokenizer = BPETokenizer.load(args.vocab)
-    model = QuadraticTransformer(
-        vocabulary_size=tokenizer.vocabulary_size,
-        embedding_dimension=args.emb,
-        feedforward_dimension=args.ff,
-        transformer_layers=args.blocks,
-        attention_heads=args.heads,
-    )
+    if args.arch == "lm":
+        model = QuadraticTransformerLM(
+            vocabulary_size=tokenizer.vocabulary_size,
+            embedding_dimension=args.emb,
+            feedforward_dimension=args.ff,
+            transformer_layers=args.blocks,
+            attention_heads=args.heads,
+            max_sequence_length=max(args.seq, 256),
+            linear=args.linear,
+        )
+    else:
+        model = QuadraticTransformer(
+            vocabulary_size=tokenizer.vocabulary_size,
+            embedding_dimension=args.emb,
+            feedforward_dimension=args.ff,
+            transformer_layers=args.blocks,
+            attention_heads=args.heads,
+        )
     model.load_flat(args.weights)
     model.eval()
 

@@ -168,7 +168,8 @@ floor belongs to the reference architecture, not to the port:
   model *which* token came last. The model therefore predicts the next token
   from the multiset of the window, which carries only unigram-level evidence
   about it — about 5.4 nats on this corpus. Sequencing information would need
-  positional embeddings or a recurrence, and neither is in the C++ reference.
+  positional embeddings or a recurrence, and neither is in the C++ reference
+  (the section below adds them as an opt-in and measures the difference).
 
 Sampled from the lr 1e-3 weights (temperature 1, prompt `One day, the little girl`):
 
@@ -181,6 +182,69 @@ thher with it oum. She ughbeand Shave n streslooked hrefriend,thonthe v,
 
 Real words and fragments of TinyStories phrasing appear, but there is no
 sentence structure to sample — which is what the loss floor predicts.
+
+## The reference architecture: residuals + RoPE (measured)
+
+`example_transformer.cpp` is a toy: no residual connections and no positional
+information. The upstream project's README credits its own results — 2.65
+validation loss on TinyStories with a 120k model, 62% BLiMP on BabyLM — to a
+different implementation described as "exactly the same as a transformer just
+with squarewise FFN": a real transformer whose feedforward block is
+`QuadraticDense -> GELU -> QuadraticDense`. Nothing in this repository's C++ can
+express that: `boilerplate/activations.h` has a `Residual` hook, but there is no
+attention-position code anywhere.
+
+`qnn/lm.py` adds that model as an opt-in. `--arch lm` selects it, `--linear`
+freezes `W_quad` at zero for the linear-FFN baseline the project compares
+against:
+
+```
+tokens -> embedding
+       -> 4 x [ LayerNorm -> causal self-attention (RoPE) -> + x ]
+              [ LayerNorm -> QuadraticDense(->ff) -> GELU
+                           -> QuadraticDense(->dim) -> + x ]
+       -> LayerNorm -> QuadraticDense(->vocab)
+```
+
+```
+python python/train.py --arch lm --train data/TinyStories/tinystories-train.txt \
+    --valid data/TinyStories/tinystories-valid.txt --vocab runs/ts_vocab.txt \
+    --seq 64 --batch 8 --epochs 1 --steps-per-epoch 3000 --max-steps-per-epoch 3000 \
+    --output-dir runs/lm_ts_q
+```
+
+Same corpus, tokenizer, sequence (64), batch (8), optimizer and step count as
+the run above:
+
+| model | parameters | steps | train loss | val loss | nats/byte | bits/byte |
+| --- | --- | --- | --- | --- | --- | --- |
+| faithful stack | 2,283,776 | 4,000 | 5.476 | 5.470 | 2.173 | 3.134 |
+| pre-norm + RoPE, quadratic FFN | 1,463,424 | 3,000 | 4.366 | **3.803** | 1.510 | **2.179** |
+| pre-norm + RoPE, linear FFN | 939,136 | 3,000 | 4.440 | 3.856 | 1.531 | 2.209 |
+
+So the missing ingredients, not the quadratic layer, were what capped the earlier
+runs: the same data drops from 5.470 to 3.803 nats/token (3.13 to 2.18
+bits/byte) with *fewer* steps and 36% fewer parameters. Against the previous
+experiments in this repository (character tokenizer, best 3.081 nats/char =
+4.45 bits/byte) that is 2.0 bits/byte better. The quadratic FFN also keeps an
+edge over its linear baseline at equal steps and equal data (0.053 nats/token
+with 1.56x the parameters), which is the reference project's claim in miniature.
+
+Sampled from the quadratic model (temperature 1, prompt `One day, the little girl`):
+
+```
+One day, the little girll her friendrn and Senthe me slete and ven but it was
+saysurpCigo was a ter beitud her to his babalskecled and w. He near! .
+<|endoftext|>
+gretinger sh. He 3to shina mkinght Lucke, way drowen! Letsaid to ful bown they h
+and cond, and made can Sarafintrk in the reat," Iout and she
+```
+
+Still not fluent — 3,000 steps is 5.2 MB of corpus and the vocabulary was
+learned from a 128 KiB sample — but real words, punctuation and TinyStories
+phrasing now come back, which the faithful stack never produced at any budget.
+These are one-set-of-settings comparisons, not a reproduction of the reference's
+120k-parameter or BabyLM numbers.
 
 ## Deliberate differences from the C++
 

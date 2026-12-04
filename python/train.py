@@ -28,6 +28,7 @@ sys.path.insert(0, HERE)
 
 import torch  # noqa: E402
 
+from qnn.lm import QuadraticTransformerLM  # noqa: E402
 from qnn.model import QuadraticTransformer  # noqa: E402
 from qnn.tokenizer import BPETokenizer, DEFAULT_TARGET_VOCABULARY_SIZE  # noqa: E402
 from qnn.trainer import TrainConfig, Trainer  # noqa: E402
@@ -40,6 +41,11 @@ def parse_args(argv=None):
     parser.add_argument("--vocab", default="", help="existing vocabulary file to reuse")
     parser.add_argument("--vocab-size", type=int, default=DEFAULT_TARGET_VOCABULARY_SIZE,
                         dest="vocab_size", help="BPE target vocabulary size when training one")
+    parser.add_argument("--arch", default="faithful", choices=("faithful", "lm"),
+                        help="'faithful' is the example_transformer.cpp stack; 'lm' adds "
+                             "residuals, pre-norm, RoPE and GELU (qnn.lm)")
+    parser.add_argument("--linear", action="store_true",
+                        help="with --arch lm, freeze the quadratic term (linear FFN baseline)")
     parser.add_argument("--emb", type=int, default=128, help="embedding dimension")
     parser.add_argument("--ff", type=int, default=512, help="feedforward dimension")
     parser.add_argument("--blocks", type=int, default=4, help="transformer layers")
@@ -81,13 +87,28 @@ def main(argv=None):
         tokenizer = build_tokenizer(args.train, args.vocab_size)
         print(f"vocabulary: {tokenizer.vocabulary_size} tokens in {time.time() - started:.1f}s")
 
-    model = QuadraticTransformer(
-        vocabulary_size=tokenizer.vocabulary_size,
-        embedding_dimension=args.emb,
-        feedforward_dimension=args.ff,
-        transformer_layers=args.blocks,
-        attention_heads=args.heads,
-    )
+    if args.arch == "lm":
+        model = QuadraticTransformerLM(
+            vocabulary_size=tokenizer.vocabulary_size,
+            embedding_dimension=args.emb,
+            feedforward_dimension=args.ff,
+            transformer_layers=args.blocks,
+            attention_heads=args.heads,
+            max_sequence_length=max(args.seq, 256),
+            linear=args.linear,
+        )
+        print(f"architecture: pre-norm transformer, residuals + RoPE + GELU, "
+              f"{'linear' if args.linear else 'quadratic'} FFN")
+    else:
+        if args.linear:
+            raise SystemExit("--linear only applies to --arch lm")
+        model = QuadraticTransformer(
+            vocabulary_size=tokenizer.vocabulary_size,
+            embedding_dimension=args.emb,
+            feedforward_dimension=args.ff,
+            transformer_layers=args.blocks,
+            attention_heads=args.heads,
+        )
     if args.init_weights:
         model.load_flat(args.init_weights)
         print(f"initialised from {args.init_weights}")

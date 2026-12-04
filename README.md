@@ -40,9 +40,14 @@ one forward pass and compares every intermediate tensor against the port
 On TinyStories (384-token BPE, 2.28M parameters) the port reaches validation
 loss **5.470** from `ln 384 = 5.951` in 4,000 steps and then stops; ten times the
 learning rate stops in the same place. A learnable corpus drops to 0.648 in 150
-steps with the same code, so the floor is the reference architecture's lack of
-positional information — the model can only condition on the multiset of
-preceding tokens. Numbers and the diagnostic are in `python/README.md`.
+steps with the same code, so the floor is the example's lack of positional
+information — the model can only condition on the multiset of preceding tokens.
+
+`--arch lm` opts into the architecture this project's own results come from —
+residual connections, pre-norm, RoPE and a squarewise FFN (`qnn/lm.py`) — and on
+the same data and budget reaches validation **3.803** instead of 5.470 (2.18 vs
+3.13 bits/byte), ahead of its linear-FFN baseline at 3.856. Numbers, diagnostics
+and samples are in `python/README.md`.
 
 ## Proofs and Motivations
 

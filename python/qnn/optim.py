@@ -48,6 +48,9 @@ class QuadraticAdamW:
 
         default, quadratic = [], []
         for name, tensor, _ in model.flat_tensors():
+            if not tensor.requires_grad:
+                # frozen parameters, e.g. the quadratic term of a linear baseline
+                continue
             (quadratic if name.endswith(".W_quad") else default).append(tensor)
 
         groups = [{"params": default, "lr": self.lr_eff, "weight_decay": weight_decay}]
